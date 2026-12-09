@@ -1,0 +1,575 @@
+---
+title: "DE_Survival_IMpower133"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(ggrepel)
+source("impower133/helper_function.R")
+library(rtracklayer)
+```
+
+
+```{r cars}
+baseline<-read.csv('impower133/EGAD50000000195/EGA_clinical_biomarkerdata.csv',row.names = 1)
+rna_seq <- read.csv('impower133/EGAD50000000196/EGA_tpmdata.csv',row.names = 1)
+```
+
+# summary table
+```{r}
+library(gtsummary)
+baseline$BECOG <- as.character(baseline$BECOG)
+# Assuming 'trial_data' is your dataframe
+tbl <- baseline %>%
+  select(ACTARM.2,SEX, RACE, AGE65,IMp133_NMFsubsets, Rudin_TF_subtypes, PDL1_ICscore, bTMB, TOBHX, BECOG, MBRAIN) %>%
+  tbl_summary(
+    by = ACTARM.2, # Stratify by Atezolizumab vs Placebo
+    statistic = list(all_continuous() ~ "{median} ({min}, {max})",
+                     all_categorical() ~ "{n} ({p}%)")
+  ) %>%
+  add_p()
+
+tbl %>%
+  as_flex_table() %>%
+  print(preview = "pptx")
+```
+
+
+# exclude those with 50% missing rate RNA_seq
+```{r}
+rna_filtered <- rna_seq[rowSums(rna_seq > 0) >= 0.5 * ncol(rna_seq), ]
+nrow(rna_seq)
+nrow(rna_filtered)
+nrow(rna_seq) - nrow(rna_filtered)
+```
+
+# filter out low variability gene CV (coefficient variation)
+```{r}
+rownames(rna_filtered) <- rna_filtered$UNNAMED..0
+rna_filtered$UNNAMED..0 <- NULL
+# 1. Reverse the log-transformation to get linear TPM
+# Using 2^x - 1
+rna_linear <- 2^rna_filtered - 1
+
+# 2. Filter by Mean to remove low-signal noise (Pre-CV filter)
+# Keeping genes with a mean linear TPM > 1 (adjustable threshold)
+g_mean_linear <- apply(rna_linear, 1, mean, na.rm = TRUE)
+keep_idx <- g_mean_linear > 1
+rna_linear_subset <- rna_linear[keep_idx, ]
+nrow(rna_linear) - nrow(rna_linear_subset)
+# 3. Calculate CV on the Linear TPM subset
+# CV = (Standard Deviation / Mean)
+g_sd <- apply(rna_linear_subset, 1, sd, na.rm = TRUE)
+g_mean <- apply(rna_linear_subset, 1, mean, na.rm = TRUE)
+g_cv <- g_sd / g_mean
+
+# 4. Final filter based on high variability (Top 70% of CV)
+cut_cv <- quantile(g_cv, 0.3, na.rm = TRUE)
+final_genes <- names(g_cv)[g_cv > cut_cv]
+
+# 5. Apply the filter back to your original log-transformed data
+rna_final <- rna_filtered[final_genes, ]
+
+# Results
+nrow(rna_final)
+cat("Genes removed:", nrow(rna_filtered) - nrow(rna_final))
+# rna_filtered <- rna_final
+```
+
+
+
+
+# merge data
+```{r pressure, echo=FALSE}
+rna_t <- t(as.matrix(rna_final))
+rna_t <- as.data.frame(rna_t)
+rna_t$trunc_anonymized_sample_ids <- rownames(rna_t)
+
+baseline$treatment <- ifelse(baseline$ACTARM.2=='atezo',1,0)
+baseline$trunc_anonymized_sample_ids <- gsub("-", ".", baseline$trunc_anonymized_sample_ids)
+
+baseline_gene <- merge(baseline, rna_t, by = "trunc_anonymized_sample_ids")
+
+```
+
+# Standard FDR methods
+## OS
+```{r}
+res_fdr_standard_OS  <- cox_onestep_scan(baseline_gene, 27:ncol(baseline_gene),
+                              time_var  = "OS_MONTHS",
+                              event_var = "OS_CENSOR",
+                              trt_var   = "treatment",
+                              method = "BH", alpha = 0.1)
+# 
+# res_fdr_standard_OS$gene[res_fdr_standard_OS$p_adjusted < 0.20]
+# res_fdr_standard_OS$gene[res_fdr_standard_OS$p_adjusted < 0.30]
+
+sum(res_fdr_standard_OS$pvalue < 0.05)
+```
+
+```{r}
+#check T cell related gene in the paper in top100 or not
+Tcell<-c('CD8A', 'IFNG', 'CXCL9', 'CXCL10', 'GZMA', 'GZMB', 'PRF1','TBX21')
+Tcell %in% res_fdr_standard_OS$gene[1:100]
+Tcell %in% res_fdr_standard_OS[res_fdr_standard_OS$pvalue<0.05,]$gene
+Bcell <- c('CD79A', 'CD79B', 'CD20','VPREB3')
+Bcell %in% res_fdr_standard_OS$gene[1:100]
+Bcell %in% res_fdr_standard_OS[res_fdr_standard_OS$pvalue<0.05,]$gene
+```
+
+
+```{r}
+# Checked top10 in Yuyan been filtered out or not?
+
+previous_result <- read.csv("cox_OS.csv")
+missing_topgenes <- previous_result$Gene[1:10][ !(previous_result$Gene[1:10] %in% res_fdr_standard_OS$gene) ]
+
+# Check Step 1: Sparsity (70% rule)
+missing_at_step1 <- missing_topgenes[!(missing_topgenes %in% rownames(rna_filtered))]
+
+# Check Step 2: Mean expression (Mean > 0.5 rule)
+missing_at_step2 <- missing_topgenes[(missing_topgenes %in% rownames(rna_filtered)) & 
+                                 !(missing_topgenes %in% rownames(rna_linear_subset))]
+
+# Check Step 3: Variability (CV > Median rule)
+missing_at_step3 <- missing_topgenes[(missing_topgenes %in% rownames(rna_linear_subset)) & 
+                                 !(missing_topgenes %in% final_genes)]
+
+cat("Dropped due to low frequency (0.5 rule):", missing_at_step1, "\n")
+cat("Dropped due to low expression (0.5 mean):", missing_at_step2, "\n")
+cat("Dropped due to low variability (CV filter):", missing_at_step3, "\n")
+
+g_mean['PRELID3A']
+g_sd['PRELID3A']
+g_cv['PRELID3A']
+
+g_mean['ZNF562']
+g_sd['ZNF562']
+g_cv['ZNF562']
+```
+
+
+```{r}
+hist(res_fdr_standard_OS$pvalue)
+abline(v = 0.05, col = "red", lwd = 2, lty = 2)
+
+library(qqman)
+qq(res_fdr_standard_OS$pvalue, main = "Q-Q Plot of P-values")
+```
+
+
+### volcano OS
+```{r}
+library(dplyr)
+library(ggplot2)
+library(ggrepel)
+
+res_fdr_standard_OS <- res_fdr_standard_OS %>%
+  mutate(`Treatment effect` = case_when(
+    pvalue <= 0.05 & coef_int > 0 ~ "weakened",
+    pvalue <= 0.05 & coef_int < 0 ~ "enhanced",
+    pvalue > 0.05 ~ "none"
+  ))
+
+# top 10 by significance
+top <- res_fdr_standard_OS[order(res_fdr_standard_OS$pvalue), ]$gene[1:10]
+top10_OS <- res_fdr_standard_OS %>% filter(gene %in% top)
+
+ggplot(res_fdr_standard_OS, aes(x = coef_int, y = -log10(pvalue))) +
+  
+  # base points
+  geom_point(aes(color = `Treatment effect`)) +
+  
+  scale_colour_manual(
+    name = "Treatment effect",
+    values = c("weakened" = "pink", "none" = "grey", "enhanced" = "lightblue")
+  ) +
+  
+  theme_bw() +
+  ggtitle("Cox Interaction Volcano Plot") +
+  
+  # highlight top 10 points
+  geom_point(
+    data = top10_OS,
+    aes(x = coef_int, y = -log10(pvalue)),
+    color = ifelse(top10_OS$coef_int > 0, "red", "blue"),
+    size = 2
+  ) +
+  
+  # labels
+  geom_text_repel(
+    data = top10_OS,
+    aes(x = coef_int, y = -log10(pvalue), label = gene),
+    size = 3,
+    color = "black",
+    box.padding = 1,
+    point.padding = 0.5,
+    max.overlaps = Inf,
+    force = 2,
+    segment.color = "grey50"
+  )  + labs(
+    x = "Gene × Treatment Interaction (beta3)",
+    y = "-log10(p-value)",
+    title = "Cox Interaction Volcano Plot (OS)"
+  )
+```
+
+## PFS
+```{r}
+res_fdr_standard_PFS  <- cox_onestep_scan(baseline_gene, 27:ncol(baseline_gene),
+                              time_var  = "PFS_MONTHS",
+                              event_var = "PFS_CENSOR",
+                              trt_var   = "treatment",
+                              method = "BH", alpha = 0.1)
+
+res_fdr_standard_PFS$gene[res_fdr_standard_PFS$p_adjusted < 0.20]
+res_fdr_standard_PFS$gene[res_fdr_standard_PFS$p_adjusted < 0.30]
+
+sum(res_fdr_standard_PFS$pvalue < 0.05)
+# head(res_fdr_standard_PFS)
+
+calculate_lambda(res_fdr_standard_PFS$pvalue)
+```
+
+```{r}
+hist(res_fdr_standard_PFS$pvalue)
+abline(v = 0.05, col = "red", lwd = 2, lty = 2)
+
+library(qqman)
+qq(res_fdr_standard_PFS$pvalue, main = "Q-Q Plot of P-values")
+```
+
+### volcano PFS
+```{r}
+res_fdr_standard_PFS <- res_fdr_standard_PFS %>%
+  mutate(`Treatment effect` = case_when(
+    pvalue <= 0.05 & coef_int > 0 ~ "weakened",
+    pvalue <= 0.05 & coef_int < 0 ~ "enhanced",
+    pvalue > 0.05 ~ "none"
+  ))
+
+# top 10 by significance
+top <- res_fdr_standard_PFS[order(res_fdr_standard_PFS$pvalue), ]$gene[1:10]
+top10_PFS <- res_fdr_standard_PFS %>% filter(gene %in% top)
+
+ggplot(res_fdr_standard_PFS, aes(x = coef_int, y = -log10(pvalue))) +
+  
+  # base points
+  geom_point(aes(color = `Treatment effect`)) +
+  
+  scale_colour_manual(
+    name = "Treatment effect",
+    values = c("weakened" = "pink", "none" = "grey", "enhanced" = "lightblue")
+  ) +
+  
+  theme_bw() +
+  ggtitle("Cox Interaction Volcano Plot") +
+  
+  # highlight top 10 points
+  geom_point(
+    data = top10_PFS,
+    aes(x = coef_int, y = -log10(pvalue)),
+    color = ifelse(top10_PFS$coef_int > 0, "red", "blue"),
+    size = 2
+  ) +
+  
+  # labels
+  geom_text_repel(
+    data = top10_PFS,
+    aes(x = coef_int, y = -log10(pvalue), label = gene),
+    size = 3,
+    color = "black",
+    box.padding = 1,
+    point.padding = 0.5,
+    max.overlaps = Inf,
+    force = 2,
+    segment.color = "grey50"
+  )  + labs(
+    x = "Gene × Treatment Interaction (beta3)",
+    y = "-log10(p-value)",
+    title = "Cox Interaction Volcano Plot (PFS)"
+  )
+```
+
+
+## unjusted p value manhatten plot
+
+```{R}
+# GENCODE v27 = Ensembl release 90 = used in this placenta paper
+# download.file(
+#   "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_27/gencode.v27.annotation.gtf.gz",
+#   "gencode27.gtf.gz"
+# )
+
+gtf_temp27 <- as.data.frame(import("gencode27.gtf.gz"))
+
+colnames(gtf_temp27)
+
+# # Check for AL365277
+# gtf_temp27 %>% 
+#   filter(type == "gene") %>%
+#   filter(grepl("AL365277", gene_name))
+
+ref_v27 <- gtf_temp27 %>%
+    filter(type == "gene") %>%
+    dplyr::select(gene_name, seqnames, start, end, gene_type,gene_id) %>%
+    dplyr::rename(
+        gene         = gene_name,
+        chr          = seqnames,
+        gene_biotype = gene_type
+    ) %>%
+    mutate(
+        chr = as.character(chr),
+        chr = sub("^chr", "", chr)
+    ) %>%
+    distinct(gene, .keep_all = TRUE)                            
+# Check how many are now matched
+matched <- sum(res_fdr_standard_OS$gene %in% ref_v27$gene)
+still_missing <- res_fdr_standard_OS$gene[!res_fdr_standard_OS$gene %in% ref_v27$gene]
+
+cat("Total genes in results:    ", nrow(res_fdr_standard_OS), "\n")
+cat("Matched in GENCODE v27:    ", matched, "\n")
+cat("Still missing:             ", length(still_missing), "\n")
+```
+
+```{r}
+res_fdr_standard_OS <- res_fdr_standard_OS %>%
+  mutate(row_num = row_number())
+
+# Then find the rows for missing genes
+missing_rows <- res_fdr_standard_OS %>%
+  filter(gene %in% still_missing) %>%
+  dplyr::select(row_num, gene, pvalue)
+
+print(missing_rows)
+```
+
+
+# Enrichment analysis
+## enrichGO
+### OS
+```{r}
+# BiocManager::install("org.Hs.eg.db")
+
+# BiocManager::install(c(
+#   "clusterProfiler",
+#   "ReactomePA",
+#   "AnnotationDbi"
+# ))
+
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+library(clusterProfiler)
+library(ReactomePA)
+# 
+res_fdr_standard_OS_enrich<-res_fdr_standard_OS %>%
+  inner_join(ref_v27, by = "gene")
+
+
+clean_ids <- function(x) sub("\\..*", "", x)
+
+genes <- unique(res_fdr_standard_OS_enrich[res_fdr_standard_OS_enrich$pvalue < 0.05,]$gene_id)
+genes <- clean_ids(genes)
+bg_symbols <- res_fdr_standard_OS_enrich$gene_id
+bg_symbols <- clean_ids(bg_symbols)
+
+# genes <- unique(res_fdr_standard_OS_enrich[res_fdr_standard_OS_enrich$pvalue < 0.05,]$gene)
+# genes <- clean_ids(genes)
+# bg_symbols <- res_fdr_standard_OS_enrich$gene
+# bg_symbols <- clean_ids(bg_symbols)
+# DE genes
+map <- bitr(genes,
+            fromType="ENSEMBL",
+            toType="ENTREZID",
+            OrgDb=org.Hs.eg.db)
+genes_entrez <- unique(na.omit(map$ENTREZID))
+
+# Background genes
+bg_map <- bitr(bg_symbols,
+               fromType="ENSEMBL",
+               toType="ENTREZID",
+               OrgDb=org.Hs.eg.db)
+bg_entrez <- unique(na.omit(bg_map$ENTREZID))
+ego_bp <- enrichGO(
+  gene          = genes_entrez,
+  OrgDb         = org.Hs.eg.db,
+  keyType       = "ENTREZID",
+  ont           = "BP",
+  pAdjustMethod = "BH",
+  qvalueCutoff  = 0.05,
+  universe   = bg_entrez
+)
+ego_bp <- setReadable(ego_bp, OrgDb=org.Hs.eg.db, keyType="ENTREZID")
+df <- as.data.frame(ego_bp)
+
+
+```
+
+### PFS
+```{r}
+res_fdr_standard_PFS_enrich<-res_fdr_standard_PFS %>%
+  inner_join(ref_v27, by = "gene")
+
+clean_ids <- function(x) sub("\\..*", "", x)
+
+genes <- unique(res_fdr_standard_PFS_enrich[res_fdr_standard_PFS_enrich$pvalue < 0.05,]$gene_id)
+genes <- clean_ids(genes)
+bg_symbols <- res_fdr_standard_PFS_enrich$gene_id
+bg_symbols <- clean_ids(bg_symbols)
+# DE genes
+map <- bitr(genes,
+            fromType="ENSEMBL",
+            toType="ENTREZID",
+            OrgDb=org.Hs.eg.db)
+genes_entrez <- unique(na.omit(map$ENTREZID))
+
+# Background genes
+bg_map <- bitr(bg_symbols,
+               fromType="ENSEMBL",
+               toType="ENTREZID",
+               OrgDb=org.Hs.eg.db)
+bg_entrez <- unique(na.omit(bg_map$ENTREZID))
+ego_bp <- enrichGO(
+  gene          = genes_entrez,
+  OrgDb         = org.Hs.eg.db,
+  keyType       = "ENTREZID",
+  ont           = "BP",
+  pAdjustMethod = "BH",
+  pvalueCutoff  = 1, 
+  qvalueCutoff  = 1,
+  universe   = bg_entrez
+)
+ego_bp <- setReadable(ego_bp, OrgDb=org.Hs.eg.db, keyType="ENTREZID")
+df_go_pfs <- as.data.frame(ego_bp)
+```
+
+## GSE GO
+
+# OS
+```{r}
+library(GSVA)
+library(enrichplot)
+#BiocManager::install("GSVA")
+# 1. Calculate Z-score if not already in your output table
+res_fdr_standard_OS$z_score <- res_fdr_standard_OS$coef_int / res_fdr_standard_OS$se_int
+
+# 2. Create the named vector for clusterProfiler
+# Sorting is critical: GSEA needs the list from most positive to most negative
+gene_list <- res_fdr_standard_OS$z_score
+names(gene_list) <- res_fdr_standard_OS$gene
+gene_list <- sort(gene_list, decreasing = TRUE)
+
+# 3. Run GSEA
+gse_res <- gseGO(geneList = gene_list, 
+                 OrgDb = org.Hs.eg.db, 
+                 ont = "BP", 
+                 minGSSize = 10, 
+                 maxGSSize = 500,
+                 keyType = "SYMBOL",
+                 pvalueCutoff = 0.05)
+
+
+df_gsea <- as.data.frame(setReadable(gse_res, OrgDb=org.Hs.eg.db, keyType="ENTREZID"))
+```
+
+
+```{r}
+gseaplot2(gse_res, geneSetID = 1:3)
+
+df_gsea_plot <- df_gsea[order(df_gsea$NES, decreasing = TRUE), ][1:10, ]
+
+# 2. Plotting
+ggplot(df_gsea_plot, aes(x = reorder(Description, NES), y = NES, fill = p.adjust)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  # Adding a vertical line at 0 helps distinguish Up vs Down
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+  labs(x = "Pathway", 
+       y = "NES",
+       title = "Top 5 Pathways") +
+  theme_minimal() 
+
+df_gsea_plot <- df_gsea[order(df_gsea$NES, decreasing = FALSE), ][1:10, ]
+ggplot(df_gsea_plot, aes(x = reorder(Description, -NES), y = NES, fill = p.adjust)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  # Adding a vertical line at 0 helps distinguish Up vs Down
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+  labs(x = "Pathway", 
+       y = "NES",
+       title = "Top 5 Pathways") +
+  theme_minimal() 
+```
+
+
+# PFS
+```{r}
+res_fdr_standard_PFS$z_score <- res_fdr_standard_PFS$coef_int / res_fdr_standard_PFS$se_int
+
+# 2. Create the named vector for clusterProfiler
+# Sorting is critical: GSEA needs the list from mPFSt pPFSitive to mPFSt negative
+gene_list <- res_fdr_standard_PFS$z_score
+names(gene_list) <- res_fdr_standard_PFS$gene
+gene_list <- sort(gene_list, decreasing = TRUE)
+
+# 3. Run GSEA
+gse_res_pfs <- gseGO(geneList = gene_list, 
+                 OrgDb = org.Hs.eg.db, 
+                 ont = "BP", 
+                 minGSSize = 10, 
+                 maxGSSize = 500,
+                 keyType = "SYMBOL",
+                 pvalueCutoff = 0.05)
+
+
+df_gsea_pfs <- as.data.frame(setReadable(gse_res_pfs, OrgDb=org.Hs.eg.db, keyType="ENTREZID"))
+```
+
+```{r}
+gseaplot2(gse_res_pfs, geneSetID = 1:3)
+
+df_gsea_plot_pfs <- df_gsea_pfs[order(df_gsea_pfs$NES, decreasing = TRUE), ][1:10, ]
+
+# 2. Plotting
+ggplot(df_gsea_plot_pfs, aes(x = reorder(Description, NES), y = NES, fill = p.adjust)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  # Adding a vertical line at 0 helps distinguish Up vs Down
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+  labs(x = "Pathway", 
+       y = "NES",
+       title = "Top 5 Pathways") +
+  theme_minimal() 
+
+df_gsea_plot_pfs <- df_gsea_pfs[order(df_gsea_pfs$NES, decreasing = FALSE), ][1:10, ]
+ggplot(df_gsea_plot_pfs, aes(x = reorder(Description, -NES), y = NES, fill = p.adjust)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  # Adding a vertical line at 0 helps distinguish Up vs Down
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+  labs(x = "Pathway", 
+       y = "NES",
+       title = "Top 5 Pathways") +
+  theme_minimal() 
+```
+
+# Compared to the paper T-cell and B-cell elavated gene
+
+```{r}
+gene_list <- c('CD8A', 'IFNG', 'CXCL9', 'CXCL10', 'GZMA', 'GZMB', 'PRF1', 'TBX21')
+
+res_fdr_standard_OS[res_fdr_standard_OS$gene %in%gene_list ,]
+```
+
+```{r}
+gene_list <- c('CD79A', 'CD79B', 'CD20', 'VPREB3')
+res_fdr_standard_OS[res_fdr_standard_OS$gene %in%gene_list,]
+```
+
+
+
+
+
+
+
